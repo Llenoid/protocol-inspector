@@ -1,0 +1,5 @@
+pytest>=8.4.1
+pytest-cov>=6.2.1
+pytest-asyncio>=1.1.0
+pytest-mock==3.14.1
+greenlet>=3.2.3

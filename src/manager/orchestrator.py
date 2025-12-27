@@ -1,0 +1,96 @@
+import asyncio
+from typing import Dict, List, Optional
+from datetime import datetime
+from src.engine.mqtt_engine import MQTTEngine
+from src.models.packets import MQTTPacket
+
+class SessionManager:
+    """
+    The Orchestrator/Brain of the application.
+    Responsibility: State reconciliation, history tracking, and error handling.
+    """
+    def __init__(self, engine: MQTTEngine):
+        self.engine = engine
+        self.history: List[MQTTPacket] = []
+        self.is_active = False
+        self.connection_error: Optional[str] = None
+
+        # QoS 1 Tracking Map: {packet_id: MQTTPacket}
+        self.pending_acks: Dict[int, MQTTPacket] = {}
+
+    async def start_session(self):
+        """
+        The main entry point. Performs handshake and starts the background 
+        listening loop which feeds the history.
+        """
+        self.is_active = True
+        try:
+            # Identity/Handshake phase
+            await self.engine.handshake()
+
+            # Start the continuous monitoring loop
+            # This is Question 9: How we handle the lifecycle
+            while self.is_active:
+                # This call waits (blocks) until a full packet arrives
+                packet = await self.engine.parse_next()
+                self._process_incoming_packet(packet)
+
+        except asyncio.IncompleteReadError:
+            self.connection_error = "Remote broker disconnected unexpectedly."
+            self._handle_disconnect()
+        except Exception as e:
+            self.connection_error = f"Internal Error: {e}"
+            self._handle_disconnect()
+        finally:
+            self.is_active = False
+
+    def _process_incoming_packet(self, packet: MQTTPacket):
+        """
+        Routes incoming packets to logic handlers.
+        """
+        self.history.append(packet)
+
+        # Question 10 Logic: The 'Reconciliation'
+        if packet.packet_type == "PUBACK":
+            # Extract PID from the details we parsed in the engine
+            pid = packet.details.get("packet_id")
+            if pid in self.pending_acks:
+                # Match found! Update the original outgoing message
+                original_msg = self.pending_acks.pop(pid)
+                original_msg.details["status"] = "Confirmed"
+                original_msg.details["confirmed_at"] = packet.timestamp
+
+    async def publish_secure(self, topic: str, payload: str):
+        """
+        A high-level action that handles the 'Pending' state before sending.
+        """
+        # Get next ID from engine
+        pid = self.engine.packet_id_counter
+
+        # Create the 'Pending' packet record for the UI
+        outbound_pkt = MQTTPacket(
+            timestamp=datetime.now(),
+            direction="TX",
+            packet_type="PUBLISH",
+            raw_bytes=b"", # Optional: Could be filled by engine
+            details={
+                "topic": topic, 
+                "payload": payload, 
+                "packet_id": pid, 
+                "status": "Pending"
+            },
+            length=0 
+        )
+
+        # Track it
+        self.pending_acks[pid] = outbound_pkt
+        self.history.append(outbound_pkt)
+
+        # Tell the engine to actually put the bytes on the wire
+        await self.engine.send(topic, payload)
+
+    def _handle_disconnect(self):
+        """Updates UI state for all pending work when the connection dies."""
+        for pkt in self.pending_acks.values():
+            pkt.details["status"] = "Failed (Disconnect)"
+        self.pending_acks.clear()

@@ -5,23 +5,17 @@ from src.engine.mqtt_engine import MQTTEngine
 from src.models.packets import MQTTPacket
 
 class SessionManager:
-    """
-    The Orchestrator/Brain of the application.
-    Responsibility: State reconciliation, history tracking, and error handling.
-    """
     def __init__(self, engine: MQTTEngine):
         self.engine = engine
         self.history: List[MQTTPacket] = []
         self.is_active = False
         self.connection_error: Optional[str] = None
-
-        # QoS 1 Tracking Map: {packet_id: MQTTPacket}
         self.pending_acks: Dict[int, MQTTPacket] = {}
 
     async def start_session(self):
         """
-        The main entry point. Performs handshake and starts the background 
-        listening loop which feeds the history.
+        Performs handshake and starts the background listening loop
+        which feeds the history.
         """
         self.is_active = True
         try:
@@ -29,7 +23,6 @@ class SessionManager:
             await self.engine.handshake()
 
             # Start the continuous monitoring loop
-            # This is Question 9: How we handle the lifecycle
             while self.is_active:
                 # This call waits (blocks) until a full packet arrives
                 packet = await self.engine.parse_next()
@@ -50,7 +43,6 @@ class SessionManager:
         """
         self.history.append(packet)
 
-        # Question 10 Logic: The 'Reconciliation'
         if packet.packet_type == "PUBACK":
             # Extract PID from the details we parsed in the engine
             pid = packet.details.get("packet_id")

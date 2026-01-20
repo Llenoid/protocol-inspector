@@ -86,17 +86,23 @@ class MQTTEngine(BaseProtocolEngine[MQTTPacket]):
         while True:
             # Read raw byte
             reader = self._get_reader()
-            encoded_byte = await self.reader.readexactly(1)
+            encoded_byte = await reader.readexactly(1)
             byte = encoded_byte[0]
 
-            # Extract data
-            value += (byte & 0x7F) * multiplier
+            value, multiplier, is_done = self._process_byte(byte, multiplier, value)
 
-            # Check for continuation bit
-            if (byte & 0x80) == 0:
+            if is_done:
                 return value
 
-            multiplier *= 128
+    @staticmethod
+    def _process_byte(byte: int, multiplier: int, current_value: int) -> tuple[int, int, bool]:
+        if multiplier >= 128**3:
+            raise ValueError("Maximum length exceeded")
 
-            if multiplier > 128**3:
-                raise ValueError("Malformed Remaining Length")
+        new_value = current_value + (byte & 0x7F) * multiplier
+        if (byte & 0x80) == 0:
+            return new_value, multiplier, True
+
+        new_multiplier = multiplier * 128
+
+        return new_value, new_multiplier, False

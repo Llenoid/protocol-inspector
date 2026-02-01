@@ -1,9 +1,10 @@
 from asyncio import StreamReader, StreamWriter
 from datetime import datetime
+from operator import le
 import struct
-from typing import override
+from typing import Any, List, override
 from src.engine.base import BaseProtocolEngine, Payload
-from src.models.packets import MQTTPacket
+from src.models.packets import MQTTPacket, MQTTPacketType, PacketField
 
 
 class MQTTEngine(BaseProtocolEngine[MQTTPacket]):
@@ -13,6 +14,20 @@ class MQTTEngine(BaseProtocolEngine[MQTTPacket]):
         self.packet_id_counter = 1  # Standard MQTT requirement
         self.protocol_name = "MQTT"
         self.protocol_level = 0x04 # 3.1.1
+        self._cursor = 0
+
+    def _add_field(self, fields: List[PacketField], name: str, length: int, value: Any, desc: str = ""):
+        """
+        Records a field's metadata and advances the byte cursor.
+        """
+        fields.append(PacketField(
+            name=name,
+            offset=self._cursor,
+            length=length,
+            value=value,
+            description=desc
+        ))
+        self._cursor += length
 
     @override
     async def handshake(self):
@@ -48,51 +63,79 @@ class MQTTEngine(BaseProtocolEngine[MQTTPacket]):
         The Framing Loop: Reads the stream and converts bytes to MQTTPacket objects.
         This follows the 'Pure Parser' pattern.
         """
+
+        fields: List[PacketField] = []
+        self._cursor = 0
+
         # Read Fixed Header Byte 1 (Type & Flags)
         fixed_header = await self.reader.readexactly(1)
         byte1 = fixed_header[0]
 
-        # Decode the variable length (The core protocol challenge)
-        remaining_length = await self.decode_remaining_length()
+        # bitshift to get the type
+        p_type_val = byte1 >> 4
+        try:
+            p_type_name = MQTTPacketType(p_type_val).name
+        except ValueError:
+            p_type_name = f"UNKNOWN({p_type_val})"
+
+        self._add_field(fields, "Fixed Header", 1, hex(byte1), f"Type: {p_type_name}")
+
+        # Decode the variable length (Byte 1 to 4)
+        remaining_length, len_bytes = await self.decode_remaining_length_with_fields(fields)
 
         # Read the variable header and payload based on length
         packet_body = await self.reader.readexactly(remaining_length)
 
-        # Map the internal byte1 to a human-readable type
-        types = {1: "CONNECT", 2: "CONNACK", 3: "PUBLISH", 4: "PUBACK", 
-                 8: "SUBSCRIBE", 9: "SUBACK", 12: "PINGREQ", 13: "PINGRESP"}
-        p_type_val = byte1 >> 4
-        p_type_name = types.get(p_type_val, f"UNKNOWN({p_type_val})")
+        # Parsing for Packet ID
+        details = {}
+        if p_type_val == MQTTPacketType.PUBACK:
+            pid = struct.unpack("!H", packet_body)[0]
+            self._add_field(fields,"Packet ID", 2, pid)
+            details["packet_id"] = pid
+        elif p_type_val == MQTTPacketType.PUBLISH:
+            topic_len = struct.unpack("!H", packet_body[:2])[0]
+            self._add_field(fields, "Topic Length", 2, topic_len)
+            topic = packet_body[2:2+topic_len].decode('utf-8','ignore')
+            self._add_field(fields, "Topic", topic_len, topic)
+
+            payload_data = packet_body[2+topic_len:]
+            self._add_field(fields, "Payload", len(payload_data), "Binary Data")
+
+            details["topic"] = topic
+            details["payload"] = payload_data.decode('utf-8', 'ignore')
 
         # Build the immutable model for the UI/Session Manager
         return MQTTPacket(
             timestamp=datetime.now(),
             direction="RX",
             packet_type=p_type_name,
-            raw_bytes=fixed_header + struct.pack("!B", remaining_length) + packet_body, # simplified raw view
-            details={}, # Future logic: specialized parsing based on type
-            length=remaining_length
+            raw_bytes=fixed_header + len_bytes + body,
+            details=details,
+            length=remaining_length,
+            fields=fields
         )
 
-    async def decode_remaining_length(self) -> int:
+    async def decode_remaining_length_with_fields(self, fields: List[PacketField]) -> tuple[int, bytes]:
         """
-        TASK: Implement the MQTT variable-length integer decoding.
-        Refer to the 'continuation bit' logic: 
-        Keep reading bytes as long as the 7th bit is
+        Implementation of the MQTT variable-length integer decoding
+        that also populates the X-Ray 'fields' list
         """
         multiplier = 1
         value = 0
+        length_bytes = bytearray()
 
         while True:
             # Read raw byte
             reader = self._get_reader()
             encoded_byte = await reader.readexactly(1)
             byte = encoded_byte[0]
+            length_bytes.append(byte)
 
             value, multiplier, is_done = self._process_byte(byte, multiplier, value)
 
             if is_done:
-                return value
+                self._add_field(fields, "Remaining Length", len(length_bytes), value)
+                return value, bytes(length_bytes)
 
     @staticmethod
     def _process_byte(byte: int, multiplier: int, current_value: int) -> tuple[int, int, bool]:

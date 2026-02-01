@@ -1,12 +1,17 @@
 import asyncio
 from typing import Dict, List, Optional
 from datetime import datetime
+from src.manager import broadcaster
+from src.persistence.database import ProfileManager
 from src.engine.mqtt_engine import MQTTEngine
 from src.models.packets import MQTTPacket
+from src.manager.broadcaster import BroadcasterService
 
 class SessionManager:
-    def __init__(self, engine: MQTTEngine):
+    def __init__(self, engine: MQTTEngine, broadcaster: BroadcasterService | None =None, db: ProfileManager | None =None):
         self.engine = engine
+        self.broadcaster = broadcaster
+        self.db = db
         self.history: List[MQTTPacket] = []
         self.is_active = False
         self.connection_error: Optional[str] = None
@@ -43,6 +48,9 @@ class SessionManager:
         """
         self.history.append(packet)
 
+        if self.db:
+            self.db.log_packet(packet.to_dict())
+
         if packet.packet_type == "PUBACK":
             # Extract PID from the details we parsed in the engine
             pid = packet.details.get("packet_id")
@@ -51,6 +59,9 @@ class SessionManager:
                 original_msg = self.pending_acks.pop(pid)
                 original_msg.details["status"] = "Confirmed"
                 original_msg.details["confirmed_at"] = packet.timestamp
+
+        if self.broadcaster:
+            asyncio.create_task(self.broadcaster.push_event(packet.to_dict()))
 
     async def publish_secure(self, topic: str, payload: str):
         """
